@@ -219,8 +219,9 @@ async def update(ctx):
                     shutil.move(project_name + "/" + i + "/" + file, i + "/" + file)
         shutil.rmtree(project_name, onerror=on_rm_error)
 
-        unload_all_cogs()
-        initial_cog_load()
+        # Do not reload cogs in this process: modules/ stay cached in sys.modules, so new
+        # cogs would import stale modules and fail before the restart below runs.
+        # The restart loads every cog and module fresh.
 
         print_log("update completed")
         await ctx.followup.send("업데이트가 완료되었습니다.")
