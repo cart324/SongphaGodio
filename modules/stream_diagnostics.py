@@ -172,7 +172,7 @@ def classify_http_403(
         if action not in actions:
             actions.append(action)
 
-    for key in ("availability", "format_id", "protocol", "yt_dlp_version"):
+    for key in ("availability", "format_id", "protocol", "extraction_path", "yt_dlp_version"):
         if metadata.get(key) is not None:
             details.append(f"{key}={_tag(metadata[key])}")
     client = _tag((value("c") or "unknown").upper())

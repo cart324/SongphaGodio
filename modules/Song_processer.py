@@ -1,5 +1,8 @@
 import re
 import asyncio
+import atexit
+import queue
+import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import subprocess
 import discord
@@ -21,24 +24,58 @@ EXTRACTION_NICE = 5
 EXTRACTION_CPU_LIMIT = 3
 
 
-def _initialize_extraction_worker() -> None:
-    """Keep extraction workers and their child processes away from one playback CPU."""
-    thread_id = threading.get_native_id()
+def _compute_extraction_cpus() -> frozenset[int] | None:
+    """CPUs for extraction work: everything except the playback CPU.
 
-    if hasattr(os, "sched_getaffinity") and hasattr(os, "sched_setaffinity"):
+    The playback CPU is the lowest CPU of the bot process, matching
+    _pin_playback_workers in cogs/Audio_player.py.
+    """
+    if not hasattr(os, "sched_getaffinity"):
+        return None
+    try:
+        available_cpus = sorted(os.sched_getaffinity(0))
+    except OSError:
+        return None
+    if len(available_cpus) < 2:
+        return None
+    return frozenset(available_cpus[1:1 + EXTRACTION_CPU_LIMIT])
+
+
+# Computed once on import (main thread). sched_getaffinity(0) reports the calling
+# thread, so recomputing inside an already restricted extraction thread would
+# drop another CPU each time.
+_EXTRACTION_CPUS = _compute_extraction_cpus()
+
+
+def extraction_cpus() -> frozenset[int] | None:
+    return _EXTRACTION_CPUS
+
+
+def _isolate_current_task(task_id: int) -> None:
+    """Move a thread (task_id) or process (0) to the extraction CPUs at lower priority."""
+    cpus = extraction_cpus()
+    if cpus and hasattr(os, "sched_setaffinity"):
         try:
-            available_cpus = sorted(os.sched_getaffinity(thread_id))
-            if len(available_cpus) > 1:
-                extraction_cpus = set(available_cpus[1:1 + EXTRACTION_CPU_LIMIT])
-                os.sched_setaffinity(thread_id, extraction_cpus)
+            os.sched_setaffinity(task_id, cpus)
         except OSError as error:
             print(f"[WARNING] Failed to limit extraction CPU affinity: {error}")
 
     if hasattr(os, "setpriority") and hasattr(os, "PRIO_PROCESS"):
         try:
-            os.setpriority(os.PRIO_PROCESS, thread_id, EXTRACTION_NICE)
+            if os.getpriority(os.PRIO_PROCESS, task_id) < EXTRACTION_NICE:
+                os.setpriority(os.PRIO_PROCESS, task_id, EXTRACTION_NICE)
         except OSError as error:
             print(f"[WARNING] Failed to lower extraction worker priority: {error}")
+
+
+def _initialize_extraction_worker() -> None:
+    """Keep extraction threads and their child processes away from one playback CPU."""
+    _isolate_current_task(threading.get_native_id())
+
+
+def _initialize_volume_worker() -> None:
+    """The volume pool decodes whole files with ffmpeg; keep it off the playback CPU too."""
+    _isolate_current_task(0)
 
 
 EXTRACTION_EXECUTOR = ThreadPoolExecutor(
@@ -48,6 +85,8 @@ EXTRACTION_EXECUTOR = ThreadPoolExecutor(
 )
 _VOLUME_EXECUTOR = None
 YOUTUBE_WORKER_TIMEOUT = 120
+# Recycle a worker after this many requests to bound memory growth.
+YOUTUBE_WORKER_MAX_REQUESTS = 200
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -55,7 +94,7 @@ def get_volume_executor() -> ProcessPoolExecutor:
     """Return the shared process pool used for ffmpeg/pydub volume analysis."""
     global _VOLUME_EXECUTOR
     if _VOLUME_EXECUTOR is None:
-        _VOLUME_EXECUTOR = ProcessPoolExecutor(max_workers=1)
+        _VOLUME_EXECUTOR = ProcessPoolExecutor(max_workers=1, initializer=_initialize_volume_worker)
     return _VOLUME_EXECUTOR
 
 
@@ -71,30 +110,169 @@ neogulman = "https://cdn.discordapp.com/attachments/469870241699069963/125923301
 cover_channel = 1337411762252681279
 
 
+class _YoutubeWorker:
+    """One persistent yt-dlp process (modules.youtube_extract_worker serve).
+
+    Keeping it alive skips ~1.2s of Python start-up and yt-dlp import per song on
+    the Raspberry Pi, and lets yt-dlp reuse its HTTPS connections.
+    """
+
+    def __init__(self) -> None:
+        env = dict(os.environ)
+        cpus = extraction_cpus()
+        if cpus:
+            env['SONGPHA_EXTRACTION_CPUS'] = ','.join(str(cpu) for cpu in sorted(cpus))
+        env['SONGPHA_EXTRACTION_NICE'] = str(EXTRACTION_NICE)
+        env['PYTHONIOENCODING'] = 'utf-8'
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+        self.process = subprocess.Popen(
+            [sys.executable, '-m', 'modules.youtube_extract_worker', 'serve'],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=None,  # worker warnings go to the bot console
+            text=True,
+            encoding='utf-8',
+            bufsize=1,
+            cwd=PROJECT_ROOT,
+            env=env,
+            creationflags=creationflags,
+        )
+        self.requests_served = 0
+        self._next_id = 0
+        self._responses: queue.Queue = queue.Queue()
+        threading.Thread(target=self._read_responses, name='yt-worker-reader', daemon=True).start()
+
+    def _read_responses(self) -> None:
+        try:
+            for line in self.process.stdout:
+                self._responses.put(line)
+        except (OSError, ValueError):
+            pass
+        self._responses.put(None)
+
+    def is_alive(self) -> bool:
+        return self.process.poll() is None
+
+    def request(self, operation: str, url: str | None, timeout: float) -> dict:
+        self._next_id += 1
+        request_id = self._next_id
+        payload = {'id': request_id, 'op': operation, 'url': url, 'fallback_thumbnail': neogulman}
+        self.process.stdin.write(json.dumps(payload, ensure_ascii=False) + '\n')
+        self.process.stdin.flush()
+
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f'yt-dlp worker timed out after {timeout}s')
+            try:
+                line = self._responses.get(timeout=remaining)
+            except queue.Empty:
+                continue
+            if line is None:
+                raise RuntimeError(f'yt-dlp worker exited (returncode={self.process.poll()})')
+            try:
+                response = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise RuntimeError('yt-dlp worker returned an invalid response') from error
+            if response.get('id') == request_id:
+                self.requests_served += 1
+                return response
+
+    def close(self, kill: bool = False) -> None:
+        if kill and self.is_alive():
+            self.process.kill()
+        try:
+            if self.process.stdin:
+                self.process.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            try:
+                self.process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+class YoutubeWorkerPool:
+    """At most max_workers persistent workers, each serving one request at a time."""
+
+    def __init__(self, max_workers: int) -> None:
+        self._slots = threading.BoundedSemaphore(max_workers)
+        self._lock = threading.Lock()
+        self._idle: list[_YoutubeWorker] = []
+        self._all: set[_YoutubeWorker] = set()
+
+    def _acquire(self) -> _YoutubeWorker:
+        self._slots.acquire()
+        try:
+            with self._lock:
+                while self._idle:
+                    worker = self._idle.pop()
+                    if worker.is_alive():
+                        return worker
+                    self._all.discard(worker)
+            worker = _YoutubeWorker()
+            with self._lock:
+                self._all.add(worker)
+            return worker
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def _release(self, worker: _YoutubeWorker, healthy: bool) -> None:
+        try:
+            keep = healthy and worker.is_alive() and worker.requests_served < YOUTUBE_WORKER_MAX_REQUESTS
+            if keep:
+                with self._lock:
+                    self._idle.append(worker)
+            else:
+                with self._lock:
+                    self._all.discard(worker)
+                worker.close(kill=not healthy)
+        finally:
+            self._slots.release()
+
+    def run(self, operation: str, url: str | None, timeout: float = YOUTUBE_WORKER_TIMEOUT):
+        worker = self._acquire()
+        healthy = False
+        try:
+            response = worker.request(operation, url, timeout)
+            healthy = True
+        finally:
+            # A timed-out or broken worker is killed so its late answer cannot leak.
+            self._release(worker, healthy)
+
+        if not response.get('ok'):
+            raise RuntimeError((response.get('error') or 'unknown worker error')[-4000:])
+        return response.get('result')
+
+    def prewarm(self) -> None:
+        """Start one worker ahead of the first /play so it pays the import cost early."""
+        try:
+            self.run('ping', None, timeout=60)
+        except Exception:
+            print(f"[WARNING] yt-dlp worker prewarm failed:\n{traceback.format_exc()}")
+
+    def shutdown(self) -> None:
+        with self._lock:
+            workers = list(self._all)
+            self._all.clear()
+            self._idle.clear()
+        for worker in workers:
+            worker.close()
+
+
+YOUTUBE_WORKERS = YoutubeWorkerPool(EXTRACTION_MAX_WORKERS)
+atexit.register(YOUTUBE_WORKERS.shutdown)
+
+
 def _run_youtube_worker(operation: str, url: str):
     """Run yt-dlp outside the bot process so extraction cannot block voice packet timing."""
-    request = json.dumps({'url': url, 'fallback_thumbnail': neogulman}, ensure_ascii=False)
-    creationflags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-    completed = subprocess.run(
-        [sys.executable, '-m', 'modules.youtube_extract_worker', operation],
-        input=request,
-        capture_output=True,
-        text=True,
-        encoding='utf-8',
-        cwd=PROJECT_ROOT,
-        timeout=YOUTUBE_WORKER_TIMEOUT,
-        creationflags=creationflags,
-    )
-
-    try:
-        response = json.loads(completed.stdout)
-    except json.JSONDecodeError as error:
-        raise RuntimeError('yt-dlp worker returned an invalid response') from error
-
-    if completed.returncode != 0 or not response.get('ok'):
-        error_text = response.get('error') or completed.stderr or 'unknown worker error'
-        raise RuntimeError(error_text[-4000:])
-    return response.get('result')
+    return YOUTUBE_WORKERS.run(operation, url)
 
 
 def youtube_download(url: str) -> tuple:

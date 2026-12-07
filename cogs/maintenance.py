@@ -70,7 +70,8 @@ class Maintenance(commands.Cog):
             print(f'[YT-DLP UPDATE] pip_start current={current_version} target={latest_version}')
             process = await asyncio.to_thread(
                 subprocess.run,
-                [sys.executable, "-m", "pip", "install", "-U", "yt-dlp"],
+                # [default] also upgrades yt-dlp-ejs, the JS challenge solver pinned to each yt-dlp release.
+                [sys.executable, "-m", "pip", "install", "-U", "yt-dlp[default]"],
                 capture_output=True, text=True, check=False, timeout=180
             )
             print(f'[YT-DLP UPDATE] pip_exit returncode={process.returncode}')

@@ -10,7 +10,7 @@ import traceback
 from modules.error_notifier import send_error_log
 
 from modules.UI_handler import handling_embed, handling_log
-from modules.Song_processer import EXTRACTION_EXECUTOR, preprocessing_song, youtube_playlist_extract, refresh_song_urls
+from modules.Song_processer import EXTRACTION_EXECUTOR, YOUTUBE_WORKERS, preprocessing_song, youtube_playlist_extract, refresh_song_urls
 from modules.Song_processer import async_normalize_volume
 from modules.ffmpeg_log_filter import (
     AccessDeniedClassification,
@@ -1142,3 +1142,5 @@ class AudioPlayer(commands.Cog, name="audio_player"):
 
 def setup(bot):
     bot.add_cog(AudioPlayer(bot))
+    # Warm one yt-dlp worker in the background so the first /play skips its start-up.
+    EXTRACTION_EXECUTOR.submit(YOUTUBE_WORKERS.prewarm)
