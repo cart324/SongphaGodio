@@ -17,6 +17,7 @@ from mutagen.id3 import ID3
 from pydub import AudioSegment
 from io import BytesIO
 import traceback
+from contextlib import contextmanager
 
 
 EXTRACTION_MAX_WORKERS = 3
@@ -197,76 +198,66 @@ class _YoutubeWorker:
                 pass
 
 
-class YoutubeWorkerPool:
-    """At most max_workers persistent workers, each serving one request at a time."""
+class YoutubeWorkerService:
+    """One persistent worker; concurrent requests wait and are served one at a time."""
 
-    def __init__(self, max_workers: int) -> None:
-        self._slots = threading.BoundedSemaphore(max_workers)
+    def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._idle: list[_YoutubeWorker] = []
-        self._all: set[_YoutubeWorker] = set()
+        self._worker: _YoutubeWorker | None = None
 
-    def _acquire(self) -> _YoutubeWorker:
-        self._slots.acquire()
-        try:
-            with self._lock:
-                while self._idle:
-                    worker = self._idle.pop()
-                    if worker.is_alive():
-                        return worker
-                    self._all.discard(worker)
-            worker = _YoutubeWorker()
-            with self._lock:
-                self._all.add(worker)
-            return worker
-        except BaseException:
-            self._slots.release()
-            raise
+    def _discard_worker(self, kill: bool) -> None:
+        """Caller holds self._lock."""
+        if self._worker is not None:
+            self._worker.close(kill=kill)
+            self._worker = None
 
-    def _release(self, worker: _YoutubeWorker, healthy: bool) -> None:
-        try:
-            keep = healthy and worker.is_alive() and worker.requests_served < YOUTUBE_WORKER_MAX_REQUESTS
-            if keep:
-                with self._lock:
-                    self._idle.append(worker)
-            else:
-                with self._lock:
-                    self._all.discard(worker)
-                worker.close(kill=not healthy)
-        finally:
-            self._slots.release()
+    def _current_worker(self) -> _YoutubeWorker:
+        """Caller holds self._lock."""
+        worker = self._worker
+        if worker is not None and (not worker.is_alive() or worker.requests_served >= YOUTUBE_WORKER_MAX_REQUESTS):
+            self._discard_worker(kill=False)
+        if self._worker is None:
+            self._worker = _YoutubeWorker()
+        return self._worker
 
     def run(self, operation: str, url: str | None, timeout: float = YOUTUBE_WORKER_TIMEOUT):
-        worker = self._acquire()
-        healthy = False
-        try:
-            response = worker.request(operation, url, timeout)
-            healthy = True
-        finally:
-            # A timed-out or broken worker is killed so its late answer cannot leak.
-            self._release(worker, healthy)
+        with self._lock:
+            worker = self._current_worker()
+            try:
+                response = worker.request(operation, url, timeout)
+            except BaseException:
+                # A timed-out or broken worker is killed so its late answer cannot leak.
+                self._discard_worker(kill=True)
+                raise
 
         if not response.get('ok'):
             raise RuntimeError((response.get('error') or 'unknown worker error')[-4000:])
         return response.get('result')
 
+    @contextmanager
+    def stopped(self):
+        """Stop the worker and hold off extraction (e.g. while pip replaces yt-dlp).
+
+        Requests arriving meanwhile wait, then start a worker with the new yt-dlp.
+        """
+        with self._lock:
+            self._discard_worker(kill=False)
+            yield
+
     def prewarm(self) -> None:
-        """Start one worker ahead of the first /play so it pays the import cost early."""
+        """Start the worker ahead of the first /play so it pays the import cost early."""
         try:
             self.run('ping', None, timeout=60)
         except Exception:
             print(f"[WARNING] yt-dlp worker prewarm failed:\n{traceback.format_exc()}")
 
     def shutdown(self) -> None:
-        with self._lock:
-            workers = list(self._all)
-            self._all.clear()
-            self._idle.clear()
-        for worker in workers:
+        worker, self._worker = self._worker, None
+        if worker is not None:
             worker.close()
 
 
-YOUTUBE_WORKERS = YoutubeWorkerPool(EXTRACTION_MAX_WORKERS)
+YOUTUBE_WORKERS = YoutubeWorkerService()
 atexit.register(YOUTUBE_WORKERS.shutdown)
 
 
