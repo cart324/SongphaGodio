@@ -91,6 +91,20 @@ YDL_PLAYLIST_OPTIONS = {
 }
 
 
+def _audio_bitrate_kbps(info: dict) -> int | None:
+    """Average audio bitrate of the selected format in kbps (file size / duration).
+
+    tbr and the file size include video, so they are used only for audio-only formats.
+    """
+    bitrate = info.get('abr')
+    if not bitrate and info.get('vcodec') in (None, 'none'):
+        bitrate = info.get('tbr')
+        size = info.get('filesize') or info.get('filesize_approx')
+        if not bitrate and size and info.get('duration'):
+            bitrate = size * 8 / info['duration'] / 1000
+    return round(bitrate) if bitrate else None
+
+
 class _RequestLogger:
     """Stable logger for a reused YoutubeDL that reports to the current request."""
 
@@ -164,6 +178,7 @@ class Extractor:
             'format_id': info.get('format_id'),
             'protocol': info.get('protocol'),
             'extraction_path': extraction_path,
+            'audio_bitrate': _audio_bitrate_kbps(info),
             'extracted_at': time.time(),
             'extraction_warning_codes': diagnostic_logger.codes,
             'extraction_warning_count': diagnostic_logger.warning_count,

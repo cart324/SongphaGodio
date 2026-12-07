@@ -5,6 +5,23 @@ import traceback
 from modules.error_notifier import send_error_log
 
 
+def playback_bitrate_kbps(server_info, song_cache) -> int | None:
+    """음원의 측정된 비트레이트와 현재 서버(음성 채널)의 비트레이트 중 낮은 값(kbps).
+
+    한쪽 값을 알 수 없으면 아는 값을, 둘 다 모르면 None을 반환합니다.
+    """
+    candidates = []
+    source_bitrate = song_cache.get('bitrate')
+    if source_bitrate:
+        candidates.append(int(source_bitrate))
+    # 음성 채널의 비트레이트는 bps 단위입니다. (예: 96000)
+    channel = getattr(server_info.voice_client, 'channel', None)
+    channel_bitrate = getattr(channel, 'bitrate', None)
+    if channel_bitrate:
+        candidates.append(channel_bitrate // 1000)
+    return min(candidates) if candidates else None
+
+
 async def handling_embed(server_info) -> None:
     """임베드 처리"""
     try:
@@ -48,8 +65,13 @@ async def handling_embed(server_info) -> None:
             else:
                 embed.add_field(name="다음 재생곡", value=next_title)
 
-            # 신청자 표시
-            embed.set_footer(text=f"신청자 : {song_cache['requester']}")
+            # 신청자 및 재생 비트레이트 표시
+            # 임베드 푸터는 정렬을 지원하지 않으므로 비트레이트는 신청자 아랫줄에 표시합니다.
+            footer_lines = [f"신청자 : {song_cache['requester']}"]
+            bitrate = playback_bitrate_kbps(server_info, song_cache)
+            if bitrate is not None:
+                footer_lines.append(f"비트레이트 : {bitrate}kbps")
+            embed.set_footer(text="\n".join(footer_lines))
 
             # 일시정지일 경우의 하단 버튼 배열
             if server_info.voice_client and server_info.voice_client.is_paused():

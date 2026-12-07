@@ -330,28 +330,71 @@ async def upload_cover(cover_path: str, bot: commands.Bot) -> str:
         return None
 
 
+def _kbps(bits_per_second) -> int | None:
+    try:
+        value = round(float(bits_per_second) / 1000)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def _bitrate_from_ffmpeg_log(log: str) -> int | None:
+    """Audio bitrate (kbps) from `ffmpeg -i` output.
+
+    Prefer the audio stream's own bitrate; the overall bitrate also counts video,
+    so it is used only when the file has no video stream other than cover art.
+    """
+    audio = re.search(r"Stream #[^\n]*?: Audio: [^\n]*?(\d+) kb/s", log)
+    if audio:
+        return int(audio.group(1)) or None
+    videos = re.findall(r"Stream #[^\n]*?: Video: [^\n]*", log)
+    if any('attached pic' not in line for line in videos):
+        return None
+    total = re.search(r"Duration: [^\n]*?bitrate: (\d+) kb/s", log)
+    return (int(total.group(1)) or None) if total else None
+
+
 def online_file_download(url: str) -> tuple:
     """Title and duration of a direct online media link (e.g. a Discord attachment).
 
     Runs ffprobe from an extraction thread, so it inherits the extraction CPUs.
     The title falls back to the file name when the file has no title tag.
+
+    Returns:
+        tuple: title, song_url, image, duration, bitrate(kbps 또는 None)
     """
     path = urllib.parse.urlparse(url).path
     title = os.path.splitext(urllib.parse.unquote(os.path.basename(path)))[0] or '제목 없음'
     duration = 0
+    bitrate = None
     try:
         completed = subprocess.run(
-            ['ffprobe', '-v', 'error', '-show_entries', 'format=duration:format_tags=title', '-of', 'json', url],
+            ['ffprobe', '-v', 'error', '-show_entries',
+             'format=duration,bit_rate:format_tags=title:stream=codec_type,bit_rate:stream_disposition=attached_pic',
+             '-of', 'json', url],
             capture_output=True, text=True, encoding='utf-8', timeout=15,
         )
-        file_format = json.loads(completed.stdout or '{}').get('format') or {}
+        probe = json.loads(completed.stdout or '{}')
+        file_format = probe.get('format') or {}
         tags = {str(key).lower(): value for key, value in (file_format.get('tags') or {}).items()}
         if tags.get('title'):
             title = tags['title']
         duration = int(float(file_format.get('duration') or 0))
+
+        # The overall bitrate also counts video (e.g. an .mp4 clip): prefer the audio stream's.
+        streams = probe.get('streams') or []
+        audio_streams = [stream for stream in streams if stream.get('codec_type') == 'audio']
+        has_video = any(
+            stream.get('codec_type') == 'video' and not (stream.get('disposition') or {}).get('attached_pic')
+            for stream in streams
+        )
+        if audio_streams:
+            bitrate = _kbps(audio_streams[0].get('bit_rate'))
+        if bitrate is None and not has_video:
+            bitrate = _kbps(file_format.get('bit_rate'))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"[WARNING] online_file_download could not probe {url}: {error}")
-    return title, url, neogulman, duration
+    return title, url, neogulman, duration, bitrate
 
 
 def google_drive_download(url: str):
@@ -402,6 +445,9 @@ def google_drive_download(url: str):
         else:
             duration = 0
 
+        # 음원 비트레이트(kbps) 추출
+        bitrate = _bitrate_from_ffmpeg_log(metadata)
+
         cover_path = f"covers/{file_id}.jpg"
         if not os.path.exists(cover_path):
             # 앨범 커버 추출 및 저장
@@ -420,10 +466,10 @@ def google_drive_download(url: str):
                 print(f"[WARNING] ffmpeg cover extraction failed for {url}")
                 cover_path = None
 
-        return title, download_url, cover_path, duration
+        return title, download_url, cover_path, duration, bitrate
     except Exception:
         print(f"[ERROR] google_drive_download failed for {url}:\n{traceback.format_exc()}")
-        return '제목 없음', None, None, 0
+        return '제목 없음', None, None, 0, None
 
 
 async def get_audio_metadata(file_path: str, bot: commands.Bot) -> tuple:
@@ -435,12 +481,12 @@ async def get_audio_metadata(file_path: str, bot: commands.Bot) -> tuple:
         bot (commands.bot): 봇 객체.
 
     Returns:
-        tuple: title, song_url, image, duration
+        tuple: title, song_url, image, duration, bitrate(kbps 또는 None)
     """
     try:
         if not os.path.exists(file_path):
             print(f"[ERROR] get_audio_metadata: File not found at {file_path}")
-            return "Unknown Title", file_path, neogulman, int(0)
+            return "Unknown Title", file_path, neogulman, int(0), None
 
         file_extension = os.path.splitext(file_path)[-1].lower()
 
@@ -459,12 +505,14 @@ async def get_audio_metadata(file_path: str, bot: commands.Bot) -> tuple:
 
         title = "Unknown Title"
         duration = 0
+        bitrate = None
 
         if file_extension == ".flac":
             # FLAC 파일 처리
             audio = FLAC(file_path)
             title = audio.get("title", ["Unknown Title"])[0]
             duration = audio.info.length
+            bitrate = _kbps(getattr(audio.info, 'bitrate', None))
 
             if cover is None:
                 # FLAC 커버 이미지 추출
@@ -483,6 +531,7 @@ async def get_audio_metadata(file_path: str, bot: commands.Bot) -> tuple:
             audio = MP3(file_path, ID3=ID3)
             title = audio.tags.get("TIT2", "Unknown Title").text[0] if audio.tags and "TIT2" in audio.tags else "Unknown Title"
             duration = audio.info.length
+            bitrate = _kbps(getattr(audio.info, 'bitrate', None))
 
             if cover is None:
                 # MP3 커버 이미지 추출
@@ -498,13 +547,13 @@ async def get_audio_metadata(file_path: str, bot: commands.Bot) -> tuple:
 
         else:
             print(f"[WARNING] Unsupported file format: {file_extension} for {file_path}")
-            return "Unknown Title", file_path, neogulman, int(0)
+            return "Unknown Title", file_path, neogulman, int(0), None
 
-        return title, file_path, cover if cover else neogulman, duration
+        return title, file_path, cover if cover else neogulman, duration, bitrate
 
     except Exception:
         print(f"[ERROR] get_audio_metadata failed for {file_path}:\n{traceback.format_exc()}")
-        return "Unknown Title", file_path, neogulman, int(0)
+        return "Unknown Title", file_path, neogulman, int(0), None
 
 
 def convert_sec_to_hour(sec: int) -> str:
@@ -538,6 +587,7 @@ async def preprocessing_song(url, bot: commands.Bot) -> dict:
         'volume': 0.2,
         'volume_change': 100,
         'stream_metadata': {},
+        'bitrate': None,
     }
     try:
         loop = asyncio.get_event_loop()
@@ -549,13 +599,14 @@ async def preprocessing_song(url, bot: commands.Bot) -> dict:
             title, song_url, image, duration, stream_metadata = await loop.run_in_executor(
                 EXTRACTION_EXECUTOR, youtube_download, url
             )
+            bitrate = (stream_metadata or {}).get('audio_bitrate')
 
             # 고정 볼륨
             volume_adjustment = 0.2
 
         # 구글 드라이브 링크일 경우
         elif google_drive_pattern.match(url):
-            title, song_url, cover_path, duration = await loop.run_in_executor(
+            title, song_url, cover_path, duration, bitrate = await loop.run_in_executor(
                 EXTRACTION_EXECUTOR, google_drive_download, url
             )
             # 커버 추출 실패 시
@@ -572,7 +623,7 @@ async def preprocessing_song(url, bot: commands.Bot) -> dict:
 
         # 그 외 온라인 파일 링크일 경우 (ex: 디스코드 첨부파일)
         elif online_url_pattern.match(url):
-            title, song_url, image, duration = await loop.run_in_executor(
+            title, song_url, image, duration, bitrate = await loop.run_in_executor(
                 EXTRACTION_EXECUTOR, online_file_download, url
             )
             # 고정 볼륨
@@ -581,7 +632,7 @@ async def preprocessing_song(url, bot: commands.Bot) -> dict:
         # 로컬 파일일 경우
         else:
             # 파일 정보 추출
-            title, song_url, image, duration = await get_audio_metadata(url, bot)
+            title, song_url, image, duration, bitrate = await get_audio_metadata(url, bot)
             # 고정 볼륨
             volume_adjustment = 0.2
 
@@ -595,6 +646,8 @@ async def preprocessing_song(url, bot: commands.Bot) -> dict:
             'volume': volume_adjustment,
             'volume_change': 100,
             'stream_metadata': stream_metadata,
+            # 음원의 측정된 평균 비트레이트(kbps). 모르면 None
+            'bitrate': bitrate,
         }
         return song_dict
     except Exception:
@@ -636,7 +689,7 @@ def get_refreshed_stream(original_url: str) -> tuple[str | None, dict | None]:
         _, song_url, _, _, stream_metadata = youtube_download(original_url)
         return song_url, stream_metadata
     if google_drive_pattern.match(original_url):
-        _, song_url, _, _ = google_drive_download(original_url)
+        song_url = google_drive_download(original_url)[1]
         return song_url, {}
     return original_url, None
 
@@ -667,3 +720,6 @@ async def refresh_song_urls(song_list: list) -> None:
             song['play_url'] = new_url
             if stream_metadata is not None:
                 song['stream_metadata'] = stream_metadata
+                # 재추출로 다른 포맷이 선택됐을 수 있으므로 비트레이트도 갱신합니다.
+                if stream_metadata.get('audio_bitrate'):
+                    song['bitrate'] = stream_metadata['audio_bitrate']
