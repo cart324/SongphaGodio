@@ -4,6 +4,8 @@ from collections import defaultdict
 import re
 import asyncio
 import os
+import sys
+import threading
 import time
 import requests
 import traceback
@@ -11,9 +13,10 @@ from modules.error_notifier import send_error_log
 
 from modules.UI_handler import handling_embed, handling_log
 from modules.Song_processer import EXTRACTION_EXECUTOR, YOUTUBE_WORKERS, preprocessing_song, youtube_playlist_extract, refresh_song_urls
-from modules.Song_processer import async_normalize_volume
+from modules.Song_processer import async_normalize_volume, playback_cpu_layout
 from modules.ffmpeg_log_filter import (
     AccessDeniedClassification,
+    FastPCMVolumeTransformer,
     FilteredFFmpegPCMAudio,
 )
 from modules.stream_diagnostics import format_http_403_message
@@ -48,36 +51,68 @@ VOICE_RECOVERY_TIMEOUT = 10.0
 
 
 def _pin_playback_workers(voice_client, source) -> None:
-    """Keep FFmpeg and Discord's voice sender on the CPU reserved from extraction."""
-    if not hasattr(os, 'sched_getaffinity') or not hasattr(os, 'sched_setaffinity'):
+    """Reserve the playback CPU for FFmpeg and Discord's voice sender threads.
+
+    Voice senders and FFmpeg go to the playback CPU; every other bot thread (event
+    loop, executors, gateway, stderr readers) is moved off it, so nothing in this
+    process can preempt a sender there. Threads created later inherit the
+    restriction from their creator.
+    """
+    layout = playback_cpu_layout()
+    if layout is None or not hasattr(os, 'sched_setaffinity'):
         return
+    playback_cpus, other_cpus = layout
+
+    sender_ids = {
+        thread.native_id
+        for thread in threading.enumerate()
+        if isinstance(thread, discord.player.AudioPlayer) and thread.native_id is not None
+    }
+    player_thread = getattr(voice_client, '_player', None)
+    if getattr(player_thread, 'native_id', None) is not None:
+        sender_ids.add(player_thread.native_id)
+    ffmpeg_process = getattr(source, '_process', None)
 
     try:
-        available_cpus = sorted(os.sched_getaffinity(0))
-    except OSError as error:
-        print(f"[WARNING] Failed to inspect playback CPU affinity: {error}")
-        return
+        task_ids = [int(task_id) for task_id in os.listdir('/proc/self/task')]
+    except OSError:
+        task_ids = []
 
-    if len(available_cpus) < 2:
-        return
+    targets = [(task_id, other_cpus) for task_id in task_ids if task_id not in sender_ids]
+    targets += [(task_id, playback_cpus) for task_id in sender_ids]
+    if getattr(ffmpeg_process, 'pid', None) is not None:
+        targets.append((ffmpeg_process.pid, playback_cpus))
 
-    playback_cpus = {available_cpus[0]}
-    ffmpeg_process = getattr(source, '_process', None)
-    player_thread = getattr(voice_client, '_player', None)
-    targets = (
-        ('FFmpeg', getattr(ffmpeg_process, 'pid', None)),
-        ('voice sender', getattr(player_thread, 'native_id', None)),
-    )
-
-    for target_name, target_id in targets:
-        if target_id is None:
-            continue
+    for target_id, cpus in targets:
         try:
-            os.sched_setaffinity(target_id, playback_cpus)
+            os.sched_setaffinity(target_id, cpus)
         except ProcessLookupError:
             pass
         except OSError as error:
-            print(f"[WARNING] Failed to pin {target_name} CPU affinity: {error}")
+            print(f"[WARNING] Failed to set CPU affinity of {target_id}: {error}")
+
+
+def _numbered_song_lines(titles: list[str]) -> str:
+    """Numbered title list that fits an embed description, with an omitted count."""
+    lines = []
+    length = 0
+    for index, title in enumerate(titles, start=1):
+        line = f"{index}. {title}"
+        omitted_text = f"... 외 {len(titles) - index + 1}곡"
+        if length + len(line) + 1 + len(omitted_text) > PLAYLIST_DESCRIPTION_LIMIT:
+            lines.append(omitted_text)
+            break
+        lines.append(line)
+        length += len(line) + 1
+    return "\n".join(lines)
+
+
+async def _send_late_followup(ctx, content: str | None = None, **kwargs) -> None:
+    """Interaction tokens expire after 15 minutes; a long playlist can outlast one."""
+    try:
+        await ctx.followup.send(content, ephemeral=True, **kwargs)
+    except discord.HTTPException as error:
+        print(f"[WARNING] playlist follow-up could not be sent: {error}")
 
 
 # 서버별 정보 저장을 위한 클래스
@@ -193,7 +228,16 @@ async def _reset_invalid_player(guild, bot, state, reason: str) -> None:
             try:
                 await asyncio.sleep(0)
                 await asyncio.wait_for(guild.change_voice_state(channel=None), VOICE_RECOVERY_TIMEOUT)
-                await departure
+                try:
+                    await departure
+                except asyncio.TimeoutError:
+                    # The presence belongs to another gateway session (e.g. a stopped or
+                    # crashed bot process). Discord does not answer this session's leave
+                    # request for it, but this session's join replaces it. Drop the stale
+                    # cache entry and let the caller connect instead of failing every request.
+                    print(f'[PLAYER RECOVERY] guild_id={guild.id} departure unconfirmed; '
+                          f'treating presence as another session and reconnecting')
+                    getattr(guild, '_voice_states', {}).pop(bot.user.id, None)
             finally:
                 departure.cancel()
                 await asyncio.gather(departure, return_exceptions=True)
@@ -447,7 +491,7 @@ async def play_loop(guild_id: int, bot: commands.Bot, retry_song: dict | None = 
                 expected_ip=VPN_IP,
                 **option,
             )
-            audio_with_volume = discord.PCMVolumeTransformer(source, volume=current_song['volume'])
+            audio_with_volume = FastPCMVolumeTransformer(source, volume=current_song['volume'])
             server_info.playback_id += 1
             playback_id = server_info.playback_id
             playback_end_token = object()
@@ -732,9 +776,21 @@ class AudioPlayer(commands.Cog, name="audio_player"):
                     return
 
             handling_log('playlist', user_name=ctx.author.name, index1=len(song_list))
-            added_songs_text = ""
+
+            if not song_list:
+                await ctx.followup.send("플레이리스트에 추가할 수 있는 곡이 없습니다.", ephemeral=True)
+                return
+
+            # 곡별 추출 전에 목록으로 바로 응답하고, 곡은 이어서 순서대로 추가합니다.
+            start_embed = discord.Embed(
+                title=f"추가할 곡 목록 ({len(song_list)}곡)",
+                description=_numbered_song_lines([title for _, title in song_list]),
+            )
+            start_embed.set_footer(text="곡을 순서대로 재생목록에 추가하고 있습니다. 첫 곡이 준비되면 바로 재생합니다.")
+            await ctx.followup.send(embed=start_embed, ephemeral=True)
+
             added_song_count = 0
-            omitted_song_count = 0
+            failed_titles = []
             playlist_cancelled = False
 
             for playlist_index, (url, title) in enumerate(song_list, start=1):
@@ -755,57 +811,46 @@ class AudioPlayer(commands.Cog, name="audio_player"):
                     playlist_cancelled = True
                     break
 
-                if song_info_dict:
-                    server_info.queue.append(song_info_dict)
-                    handling_log(
-                        'playlist_play',
-                        user_name=ctx.author.name,
-                        song_title=song_info_dict['title'],
-                        index1=playlist_index,
-                        index2=len(song_list),
-                    )
-                    added_song_count += 1
-                    song_line = f"{added_song_count}. {title}\n"
-                    if (
-                        omitted_song_count > 0
-                        or len(added_songs_text) + len(song_line) > PLAYLIST_DESCRIPTION_LIMIT
-                    ):
-                        omitted_song_count += 1
-                    else:
-                        added_songs_text += song_line
+                if not song_info_dict:
+                    failed_titles.append(title)
+                    continue
 
-                    # 첫 곡이 준비되는 즉시 재생하고, 재생목록 추출은 계속 진행합니다.
-                    if (
-                        not server_info.voice_client.is_playing()
-                        and not server_info.voice_client.is_paused()
-                    ):
-                        await play_loop(ctx.guild.id, self.bot)
+                server_info.queue.append(song_info_dict)
+                handling_log(
+                    'playlist_play',
+                    user_name=ctx.author.name,
+                    song_title=song_info_dict['title'],
+                    index1=playlist_index,
+                    index2=len(song_list),
+                )
+                added_song_count += 1
+
+                # 첫 곡이 준비되는 즉시 재생하고, 재생목록 추출은 계속 진행합니다.
+                if (
+                    not server_info.voice_client.is_playing()
+                    and not server_info.voice_client.is_paused()
+                ):
+                    await play_loop(ctx.guild.id, self.bot)
 
             if (
                 playlist_cancelled
                 or server_info_dict.get(ctx.guild.id) is not server_info
                 or server_info.voice_client is None
             ):
-                await ctx.followup.send(
-                    "봇이 음성 채널에서 퇴장하여 플레이리스트 추가를 중단했습니다.",
-                    ephemeral=True,
+                await _send_late_followup(
+                    ctx,
+                    f"봇이 음성 채널에서 퇴장하여 플레이리스트 추가를 중단했습니다. "
+                    f"({added_song_count}/{len(song_list)}곡 추가됨)",
                 )
                 return
 
-            if omitted_song_count > 0:
-                omitted_text = f"... 외 {omitted_song_count}곡"
-                available_length = PLAYLIST_DESCRIPTION_LIMIT - len(omitted_text) - 1
-                added_songs_text = added_songs_text[:max(0, available_length)].rstrip()
-                added_songs_text = f"{added_songs_text}\n{omitted_text}" if added_songs_text else omitted_text
-
             await handling_embed(server_info)
 
-            if not added_songs_text:
-                await ctx.followup.send("플레이리스트에 추가할 수 있는 곡이 없습니다.", ephemeral=True)
-                return
-
-            embed = discord.Embed(title="추가된 곡 목록", description=added_songs_text)
-            await ctx.followup.send(embed=embed, ephemeral=True)
+            if failed_titles:
+                await _send_late_followup(ctx, embed=discord.Embed(
+                    title=f"추가하지 못한 곡 ({len(failed_titles)}곡)",
+                    description=_numbered_song_lines(failed_titles),
+                ))
         except Exception:
             await send_error_log(traceback.format_exc(), ctx.author.name)
 
@@ -1140,7 +1185,14 @@ class AudioPlayer(commands.Cog, name="audio_player"):
             await send_error_log(traceback.format_exc())
 
 
+# Voice sender threads need the GIL for a little Python work every 20ms. With the
+# default 5ms switch interval, busy event-loop threads made them wait repeatedly;
+# measured on the Pi, 1ms cut packet gaps over 25ms from ~600 to ~5 per 40s.
+VOICE_GIL_SWITCH_INTERVAL = 0.001
+
+
 def setup(bot):
+    sys.setswitchinterval(VOICE_GIL_SWITCH_INTERVAL)
     bot.add_cog(AudioPlayer(bot))
     # Warm one yt-dlp worker in the background so the first /play skips its start-up.
     EXTRACTION_EXECUTOR.submit(YOUTUBE_WORKERS.prewarm)

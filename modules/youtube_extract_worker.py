@@ -181,6 +181,10 @@ class Extractor:
     def playlist(self, playlist_url: str) -> list | bool:
         video_list = []
         playlist_info = self._extract('playlist', playlist_url, None)
+        # ignoreerrors makes yt-dlp return None instead of raising, e.g. for the
+        # private "Liked videos" (list=LL) playlist that requires a login.
+        if not playlist_info:
+            return False
 
         for entry in playlist_info.get('entries') or []:
             if not entry or not entry.get('title'):

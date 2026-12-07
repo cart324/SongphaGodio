@@ -17,6 +17,7 @@ from mutagen.id3 import ID3
 from pydub import AudioSegment
 from io import BytesIO
 import traceback
+import urllib.parse
 from contextlib import contextmanager
 
 
@@ -25,12 +26,8 @@ EXTRACTION_NICE = 5
 EXTRACTION_CPU_LIMIT = 3
 
 
-def _compute_extraction_cpus() -> frozenset[int] | None:
-    """CPUs for extraction work: everything except the playback CPU.
-
-    The playback CPU is the lowest CPU of the bot process, matching
-    _pin_playback_workers in cogs/Audio_player.py.
-    """
+def _compute_cpu_layout() -> tuple[frozenset[int], frozenset[int]] | None:
+    """(playback CPUs, all other CPUs). The playback CPU is the lowest available one."""
     if not hasattr(os, "sched_getaffinity"):
         return None
     try:
@@ -39,17 +36,24 @@ def _compute_extraction_cpus() -> frozenset[int] | None:
         return None
     if len(available_cpus) < 2:
         return None
-    return frozenset(available_cpus[1:1 + EXTRACTION_CPU_LIMIT])
+    return frozenset(available_cpus[:1]), frozenset(available_cpus[1:])
 
 
 # Computed once on import (main thread). sched_getaffinity(0) reports the calling
-# thread, so recomputing inside an already restricted extraction thread would
-# drop another CPU each time.
-_EXTRACTION_CPUS = _compute_extraction_cpus()
+# thread, so recomputing inside an already restricted thread would drop CPUs.
+_CPU_LAYOUT = _compute_cpu_layout()
+
+
+def playback_cpu_layout() -> tuple[frozenset[int], frozenset[int]] | None:
+    """Used by cogs/Audio_player.py to reserve the playback CPU for voice playback."""
+    return _CPU_LAYOUT
 
 
 def extraction_cpus() -> frozenset[int] | None:
-    return _EXTRACTION_CPUS
+    """CPUs for extraction work: everything except the playback CPU."""
+    if _CPU_LAYOUT is None:
+        return None
+    return frozenset(sorted(_CPU_LAYOUT[1])[:EXTRACTION_CPU_LIMIT])
 
 
 def _isolate_current_task(task_id: int) -> None:
@@ -102,6 +106,7 @@ def get_volume_executor() -> ProcessPoolExecutor:
 # URL 패턴
 youtube_pattern = re.compile(r'^(http|https)://((www|m|music)\.)?(youtube\.com|youtu\.be)/')
 google_drive_pattern = re.compile(r'^(http|https)://(www\.)?drive\.google\.com/')
+online_url_pattern = re.compile(r'^(http|https)://')
 
 # 목표 RMS 값
 TARGET_RMS = 2100
@@ -325,6 +330,30 @@ async def upload_cover(cover_path: str, bot: commands.Bot) -> str:
         return None
 
 
+def online_file_download(url: str) -> tuple:
+    """Title and duration of a direct online media link (e.g. a Discord attachment).
+
+    Runs ffprobe from an extraction thread, so it inherits the extraction CPUs.
+    The title falls back to the file name when the file has no title tag.
+    """
+    path = urllib.parse.urlparse(url).path
+    title = os.path.splitext(urllib.parse.unquote(os.path.basename(path)))[0] or '제목 없음'
+    duration = 0
+    try:
+        completed = subprocess.run(
+            ['ffprobe', '-v', 'error', '-show_entries', 'format=duration:format_tags=title', '-of', 'json', url],
+            capture_output=True, text=True, encoding='utf-8', timeout=15,
+        )
+        file_format = json.loads(completed.stdout or '{}').get('format') or {}
+        tags = {str(key).lower(): value for key, value in (file_format.get('tags') or {}).items()}
+        if tags.get('title'):
+            title = tags['title']
+        duration = int(float(file_format.get('duration') or 0))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"[WARNING] online_file_download could not probe {url}: {error}")
+    return title, url, neogulman, duration
+
+
 def google_drive_download(url: str):
     """
     스트리밍 가능한 Google Drive 링크를 변환하고 ffmpeg로 재생하는 함수.
@@ -540,6 +569,14 @@ async def preprocessing_song(url, bot: commands.Bot) -> dict:
 
             # 동적 볼륨 계산
             volume_adjustment = await async_normalize_volume(song_url)
+
+        # 그 외 온라인 파일 링크일 경우 (ex: 디스코드 첨부파일)
+        elif online_url_pattern.match(url):
+            title, song_url, image, duration = await loop.run_in_executor(
+                EXTRACTION_EXECUTOR, online_file_download, url
+            )
+            # 고정 볼륨
+            volume_adjustment = 0.2
 
         # 로컬 파일일 경우
         else:

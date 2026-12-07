@@ -5,8 +5,16 @@ import os
 import re
 import threading
 import time
+import warnings
 
 import discord
+
+try:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        import audioop  # stdlib up to 3.12; the audioop-lts package provides it on 3.13+
+except ImportError:
+    audioop = None
 
 from modules.stream_diagnostics import (
     AccessDeniedClassification,
@@ -26,6 +34,25 @@ RECONNECT_PATTERN = re.compile(
 )
 MAX_STDERR_BYTES = 128 * 1024
 AUDIO_FRAME_DURATION = 0.020
+# A frame this late (or a source read this slow) is audible as a hiccup or tempo wobble.
+PLAYBACK_STALL_THRESHOLD = 0.040
+PAUSE_GAP_THRESHOLD = 2.0
+
+
+class FastPCMVolumeTransformer(discord.PCMVolumeTransformer):
+    """PCMVolumeTransformer whose per-frame work is done in C.
+
+    The installed py-cord build scales the 1920 samples of every 20ms frame in a
+    pure-Python loop: ~4-7ms of GIL-held CPU per frame on the Raspberry Pi, half
+    of the voice thread's budget. Delays there make packet timing irregular and
+    Discord's jitter buffer then speeds playback up and slows it down.
+    audioop.mul saturates like py-cord's clamp, so the output is the same.
+    """
+
+    def read(self) -> bytes:
+        if audioop is None:
+            return super().read()
+        return audioop.mul(self.original.read(), 2, min(self._volume, 2.0))
 
 
 def _safe_title(title: str | None) -> str:
@@ -194,6 +221,13 @@ class FilteredFFmpegPCMAudio(discord.FFmpegPCMAudio):
         self._access_denied_classification: AccessDeniedClassification | None = None
         self._next_frame_at: float | None = None
         self._first_http_403_at: float | None = None
+        # Playback timing: separates source stalls (FFmpeg/network) from sender stalls
+        # (the voice thread called read() late: CPU or GIL contention).
+        self._frames = 0
+        self._source_stalls = 0
+        self._source_stall_max = 0.0
+        self._sender_stalls = 0
+        self._sender_stall_max = 0.0
         self._stderr_context = {
             "play_url": source,
             "song_title": song_title,
@@ -232,11 +266,25 @@ class FilteredFFmpegPCMAudio(discord.FFmpegPCMAudio):
             return classification
 
     def read(self) -> bytes:
+        called_at = time.perf_counter()
+        if self._next_frame_at is not None:
+            late = called_at - self._next_frame_at
+            # Longer gaps are pauses: the player stops calling read() while paused.
+            if PLAYBACK_STALL_THRESHOLD <= late < PAUSE_GAP_THRESHOLD:
+                self._sender_stalls += 1
+                self._sender_stall_max = max(self._sender_stall_max, late)
+
         frame = super().read()
         if not frame:
             return frame
 
         now = time.perf_counter()
+        self._frames += 1
+        waited = now - called_at
+        if waited >= PLAYBACK_STALL_THRESHOLD and self._frames > 1:
+            self._source_stalls += 1
+            self._source_stall_max = max(self._source_stall_max, waited)
+
         if self._next_frame_at is None or now >= self._next_frame_at:
             self._next_frame_at = now + AUDIO_FRAME_DURATION
             return frame
@@ -254,6 +302,13 @@ class FilteredFFmpegPCMAudio(discord.FFmpegPCMAudio):
             try:
                 super().cleanup()
             finally:
+                if self._source_stalls or self._sender_stalls:
+                    print(
+                        f'[PLAYBACK TIMING] guild="{self._stderr_context["guild_name"]}" '
+                        f'title="{self._stderr_context["song_title"]}" frames={self._frames} '
+                        f'source_stalls={self._source_stalls}(max {self._source_stall_max * 1000:.0f}ms) '
+                        f'sender_stalls={self._sender_stalls}(max {self._sender_stall_max * 1000:.0f}ms)'
+                    )
                 try:
                     stderr_output = self._stderr_capture.finish()
                     report_ffmpeg_stderr(
