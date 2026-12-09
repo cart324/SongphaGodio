@@ -6,19 +6,17 @@ from modules.error_notifier import send_error_log
 from modules.voice_bitrate import encoder_bitrate
 
 
-def playback_bitrate_kbps(server_info, song_cache) -> int | None:
+def playback_bitrate_kbps(song_cache) -> int:
     """음원의 측정된 비트레이트와 봇이 서버로 전송하는 비트레이트 중 낮은 값(kbps).
 
-    전송 비트레이트는 음성 채널 비트레이트이며, 채널 값이 128kbps보다 낮아도 최소 128kbps로
-    전송합니다. (modules/voice_bitrate.py) 한쪽 값을 알 수 없으면 아는 값을, 둘 다 모르면 None을 반환합니다.
+    전송 비트레이트는 음원의 비트레이트를 따르며, Opus 상한(510kbps)으로 제한됩니다.
+    음원 비트레이트를 알 수 없으면 기본 전송 비트레이트(128kbps)를 표시합니다. (modules/voice_bitrate.py)
     """
-    candidates = []
     source_bitrate = song_cache.get('bitrate')
+    sent_bitrate = round(encoder_bitrate(source_bitrate) / 1000)
     if source_bitrate:
-        candidates.append(int(source_bitrate))
-    if server_info.voice_client is not None:
-        candidates.append(round(encoder_bitrate(server_info.voice_client) / 1000))
-    return min(candidates) if candidates else None
+        return min(int(source_bitrate), sent_bitrate)
+    return sent_bitrate
 
 
 async def handling_embed(server_info) -> None:
@@ -67,9 +65,7 @@ async def handling_embed(server_info) -> None:
             # 신청자 및 재생 비트레이트 표시
             # 임베드 푸터는 정렬을 지원하지 않으므로 비트레이트는 신청자 아랫줄에 표시합니다.
             footer_lines = [f"신청자 : {song_cache['requester']}"]
-            bitrate = playback_bitrate_kbps(server_info, song_cache)
-            if bitrate is not None:
-                footer_lines.append(f"비트레이트 : {bitrate}kbps")
+            footer_lines.append(f"비트레이트 : {playback_bitrate_kbps(song_cache)}kbps")
             embed.set_footer(text="\n".join(footer_lines))
 
             # 일시정지일 경우의 하단 버튼 배열

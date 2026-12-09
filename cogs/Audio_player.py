@@ -18,7 +18,7 @@ from modules.ffmpeg_log_filter import (
     AccessDeniedClassification,
     FilteredFFmpegPCMAudio,
 )
-from modules.voice_bitrate import ChannelBitrateSource
+from modules.voice_bitrate import SourceBitrateSource
 from modules.stream_diagnostics import format_http_403_message
 
 LATEST_USER_AGENT = (
@@ -491,9 +491,12 @@ async def play_loop(guild_id: int, bot: commands.Bot, retry_song: dict | None = 
                 expected_ip=VPN_IP,
                 **option,
             )
-            # 볼륨을 적용하고, 인코더 비트레이트를 음성 채널 비트레이트(최소 128kbps)에 맞춥니다.
-            audio_with_volume = ChannelBitrateSource(
-                source, volume=current_song['volume'], voice_client=server_info.voice_client
+            # 볼륨을 적용하고, 인코더 비트레이트를 음원의 비트레이트에 맞춥니다.
+            audio_with_volume = SourceBitrateSource(
+                source,
+                volume=current_song['volume'],
+                voice_client=server_info.voice_client,
+                source_kbps=current_song.get('bitrate'),
             )
             server_info.playback_id += 1
             playback_id = server_info.playback_id
