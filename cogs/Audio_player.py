@@ -16,9 +16,9 @@ from modules.Song_processer import EXTRACTION_EXECUTOR, YOUTUBE_WORKERS, preproc
 from modules.Song_processer import async_normalize_volume, playback_cpu_layout
 from modules.ffmpeg_log_filter import (
     AccessDeniedClassification,
-    FastPCMVolumeTransformer,
     FilteredFFmpegPCMAudio,
 )
+from modules.voice_bitrate import ChannelBitrateSource
 from modules.stream_diagnostics import format_http_403_message
 
 LATEST_USER_AGENT = (
@@ -491,7 +491,10 @@ async def play_loop(guild_id: int, bot: commands.Bot, retry_song: dict | None = 
                 expected_ip=VPN_IP,
                 **option,
             )
-            audio_with_volume = FastPCMVolumeTransformer(source, volume=current_song['volume'])
+            # 볼륨을 적용하고, 인코더 비트레이트를 음성 채널 비트레이트(최소 128kbps)에 맞춥니다.
+            audio_with_volume = ChannelBitrateSource(
+                source, volume=current_song['volume'], voice_client=server_info.voice_client
+            )
             server_info.playback_id += 1
             playback_id = server_info.playback_id
             playback_end_token = object()
