@@ -9,7 +9,7 @@ from modules.voice_bitrate import encoder_bitrate
 def playback_bitrate_kbps(song_cache) -> int:
     """음원의 측정된 비트레이트와 봇이 서버로 전송하는 비트레이트 중 낮은 값(kbps).
 
-    전송 비트레이트는 음원의 비트레이트를 따르며, Opus 상한(510kbps)으로 제한됩니다.
+    전송 비트레이트는 음원의 비트레이트를 따르며, 최대 320kbps로 제한됩니다.
     음원 비트레이트를 알 수 없으면 기본 전송 비트레이트(128kbps)를 표시합니다. (modules/voice_bitrate.py)
     """
     source_bitrate = song_cache.get('bitrate')

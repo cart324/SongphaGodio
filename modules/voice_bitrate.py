@@ -2,7 +2,7 @@
 
 Every song is decoded and re-encoded to Opus for Discord. Encoding above the
 source's bitrate cannot add quality, so the encoder sends at the source's
-measured bitrate (song['bitrate'], kbps), within what Opus can encode. The voice
+measured bitrate (song['bitrate'], kbps), up to 320 kbps. The voice
 channel's bitrate setting is not used.
 """
 from __future__ import annotations
@@ -13,8 +13,8 @@ from modules.ffmpeg_log_filter import FastPCMVolumeTransformer
 DEFAULT_ENCODER_BITRATE = 128_000
 # py-cord's Encoder.set_bitrate accepts 16 to 512 "kbps".
 MIN_ENCODER_BITRATE = 16_000
-# Opus cannot exceed 510 kbps with 20ms frames (1275-byte packets).
-MAX_ENCODER_BITRATE = 510_000
+# Upper limit for high-bitrate and lossless sources (Opus itself allows up to 510 kbps).
+MAX_ENCODER_BITRATE = 320_000
 
 
 def encoder_bitrate(source_kbps) -> int:
